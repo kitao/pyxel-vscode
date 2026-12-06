@@ -2,7 +2,7 @@ const PYODIDE_VERSION = "314.0.8";
 const PYODIDE_URL = `https://kitao.dev/pyxel/pyodide/v${PYODIDE_VERSION}/pyodide.js`;
 const PYODIDE_PACKAGE_URL = `https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/`;
 const PYXEL_WHEEL_PATH =
-  "pyxel-3.0.4-cp311-abi3-pyemscripten_2026_0_wasm32.whl";
+  "pyxel-3.0.6-cp311-abi3-pyemscripten_2026_0_wasm32.whl";
 const PYXEL_LOGO_PATH = "images/pyxel_logo_76x32.png";
 const TOUCH_TO_START_PATH = "images/touch_to_start_114x14.png";
 const CLICK_TO_START_PATH = "images/click_to_start_114x14.png";
@@ -127,6 +127,7 @@ async function launchPyxel(params) {
 
 async function resetPyxel() {
   const context = window.pyxelContext;
+  context.dropGeneration++;
   const previous = context.resetPromise ?? Promise.resolve();
   const pending = previous.then(_resetPyxel);
   context.resetPromise = pending;
@@ -146,9 +147,18 @@ function dropFileToPyxel(name, data) {
   const path = `/tmp/${name.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
   const pyodide = window.pyxelContext.pyodide;
   pyodide.FS.writeFile(path, new Uint8Array(data));
-  pyodide.runPython(
-    `import pyxel; pyxel._dropped_files = getattr(pyxel, '_dropped_files', []) + ['${path}']`,
-  );
+  // Older wheels still use the editor's legacy Python input path.
+  if (
+    pyodide.runPython(
+      "import pyxel; getattr(pyxel, '_supports_file_drop_events', False)",
+    )
+  ) {
+    _pendingDroppedFiles.push(path);
+  } else {
+    pyodide.runPython(
+      `import pyxel; pyxel._dropped_files = getattr(pyxel, '_dropped_files', []) + ['${path}']`,
+    );
+  }
 }
 
 // Shared runtime state and input workarounds
@@ -162,7 +172,13 @@ window.pyxelContext = {
   hasFatalError: false,
   clearPythonError: null,
   resetPromise: null,
+  dropGeneration: 0,
 };
+
+const _pendingDroppedFiles = [];
+
+// Rust drains file drops after clearing the previous frame's input.
+const _readDroppedFile = () => _pendingDroppedFiles.shift();
 
 let _virtualGamepadHeldButtons = 0;
 let _virtualGamepadPendingButtons = 0;
@@ -421,11 +437,15 @@ const _createScreenElements = async () => {
     e.preventDefault();
     e.dataTransfer.dropEffect = "copy";
   });
-  pyxelScreen.addEventListener("drop", (e) => {
+  pyxelScreen.addEventListener("drop", async (e) => {
     e.preventDefault();
     const file = e.dataTransfer.files?.[0];
-    if (file) {
-      file.arrayBuffer().then((buf) => dropFileToPyxel(file.name, buf));
+    const context = window.pyxelContext;
+    if (!file || context.resetPromise) return;
+    const generation = context.dropGeneration;
+    const buffer = await file.arrayBuffer();
+    if (generation === context.dropGeneration) {
+      dropFileToPyxel(file.name, buffer);
     }
   });
 
@@ -1020,6 +1040,7 @@ const _resetPyxel = async () => {
     pyodide._module._emscripten_cancel_main_loop();
     window.pyxelContext.clearPythonError();
     document.getElementById("pyxel-error-overlay")?.remove();
+    _pendingDroppedFiles.length = 0;
 
     pyodide.runPython(`
       import importlib
@@ -1031,6 +1052,7 @@ const _resetPyxel = async () => {
 
       import pyxel
 
+      pyxel._dropped_files = []
       pyxel._reset_statics()
 
       work_dir = "${PYXEL_WORKING_DIRECTORY}"

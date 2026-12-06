@@ -1,3 +1,7 @@
+## 1.1.2
+
+- Update the bundled Pyxel Web runtime and official examples to 3.0.6
+
 ## 1.1.1
 
 - Update the bundled Pyxel Web runtime and official examples to 3.0.4
