@@ -11,10 +11,12 @@ export type HostMessage =
     palData: string | null;
   }
   | { command: "play"; fileName: string; fileData: string }
+  | { command: "restartCancelled" }
   | { command: "key"; code: string; key: string; shift: boolean };
 
 export type WebviewMessage =
   | { command: "ready" }
+  | { command: "restartEditor"; dirty: boolean }
   | { command: "title"; title: string }
   | { command: "error"; message: string }
   | { command: "log"; message: string }
@@ -27,7 +29,6 @@ declare function acquireVsCodeApi(): {
 declare function launchPyxel(
   params: { command: string; script: string }
 ): Promise<void>;
-declare function resetPyxel(): Promise<void>;
 
 interface PyodideFileSystem {
   readFile(path: string): Uint8Array;
@@ -35,11 +36,12 @@ interface PyodideFileSystem {
 
 interface PyxelContext {
   params: { script: string };
-  pyodide?: { FS?: PyodideFileSystem };
+  pyodide?: { FS?: PyodideFileSystem; runPython(code: string): unknown };
 }
 
 declare global {
   interface Window {
+    resetPyxel: () => Promise<void>;
     pyxelContext?: PyxelContext;
     _pendingFiles?: Record<string, string>;
     _pendingScriptName?: string;
@@ -58,6 +60,7 @@ import base64
 import js
 import os
 import pyxel.cli
+import sys
 
 files = js.window._pendingFiles.to_py()
 for name, b64 in files.items():
@@ -65,6 +68,9 @@ for name, b64 in files.items():
         os.makedirs(os.path.dirname(name), exist_ok=True)
     with open(name, 'wb') as f:
         f.write(base64.b64decode(b64))
+# Pyodide survives reloads. The CLI prepends this directory on every run.
+if os.getcwd() in sys.path:
+    sys.path.remove(os.getcwd())
 pyxel.cli.run_python_script(js.window._pendingScriptName)
 `;
 
@@ -115,6 +121,26 @@ export function toErrorMessage(error: unknown): string {
   return typeof message === "string" && message ? message : String(error);
 }
 
+// Keep Python's own source excerpt, caret and exception. Only shorten an
+// error when we can identify a file from this run in the final traceback.
+export function projectError(message: string, files: Record<string, string>): string | undefined {
+  const header = "Traceback (most recent call last):\n";
+  if (!message.startsWith(header)) return;
+  const traceback = message.slice(message.lastIndexOf(header) + header.length);
+  const lines = traceback.trimEnd().split("\n");
+  let frame: string[] | undefined;
+  let index = 0;
+  for (; index < lines.length && lines[index].startsWith(" "); index++) {
+    const line = lines[index].replace(/^  File "\/pyxel_working_directory\//, '  File "');
+    const match = /^  File "(.+)", line [1-9]\d*(?:, in .+)?$/.exec(line);
+    if (!match || !Object.prototype.hasOwnProperty.call(files, match[1])) continue;
+    frame = [line.trimStart()];
+    while (lines[index + 1]?.startsWith("    ")) frame.push(lines[++index]);
+  }
+  if (!frame || !lines[index]) return;
+  return [...frame, ...lines.slice(index)].join("\n");
+}
+
 // String.fromCharCode takes the bytes as arguments, so they go in chunks.
 export function encodeBase64(bytes: Uint8Array): string {
   const chunkSize = 0x8000;
@@ -123,6 +149,23 @@ export function encodeBase64(bytes: Uint8Array): string {
     binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
   }
   return btoa(binary);
+}
+
+// Compare two saves made by the same runtime. The original file may be an
+// older format, use different compression, or not exist yet. This path lives
+// only in Pyodide's temporary filesystem, outside the game's directory.
+const SNAPSHOT_PATH = "/tmp/pyxel-editor-snapshot.pyxres";
+
+function editorSnapshot(): string | undefined {
+  const runtime = window.pyxelContext?.pyodide;
+  if (!runtime?.FS) return;
+  try {
+    runtime.runPython(`import pyxel\npyxel.save("${SNAPSHOT_PATH}")`);
+    return encodeBase64(runtime.FS.readFile(SNAPSHOT_PATH));
+  } catch {
+    // If comparison is unavailable, ask before discarding anything.
+    return undefined;
+  }
 }
 
 export interface KeyStep {
@@ -232,8 +275,17 @@ export function start(): void {
   const api = acquireVsCodeApi();
   const post = (message: WebviewMessage) => api.postMessage(message);
   const reportError = (message: string) => post({ command: "error", message });
+  let restartingEditor = false;
+  const restartDialog = document.querySelector<HTMLDialogElement>("#pyxel-restarting");
+  restartDialog?.addEventListener("cancel", (event) => event.preventDefault());
+  restartDialog?.addEventListener("keydown", (event) => event.stopPropagation());
+  const finishRestart = () => {
+    restartingEditor = false;
+    restartDialog?.close();
+  };
 
   const reportFatal = (message: string) => {
+    finishRestart();
     const element = document.getElementById("pyxel-error");
     if (element) {
       element.textContent = message;
@@ -250,7 +302,18 @@ export function start(): void {
   const originalConsoleError = console.error;
   console.error = (...args: unknown[]) => {
     originalConsoleError.apply(console, args);
-    reportError(args.join(" "));
+    const message = args.join(" ");
+    const summary = window._pendingFiles && projectError(message, window._pendingFiles);
+    if (!summary) return reportError(message);
+    // The bundled runtime writes its overlay just after calling console.error.
+    // Keep the complete traceback in Output without opening a second panel.
+    queueMicrotask(() => {
+      const overlay = document.getElementById("pyxel-error-overlay");
+      if (overlay?.textContent !== message) return reportError(message);
+      overlay.textContent = summary;
+      overlay.scrollTop = 0;
+      post({ command: "log", message });
+    });
   };
   const originalConsoleLog = console.log;
   console.log = (...args: unknown[]) => {
@@ -259,6 +322,7 @@ export function start(): void {
   };
 
   let saveSessionId: number | undefined;
+  let savedResource: string | undefined;
 
   // Pyxel saves through window._savePyxelFile; a getter keeps the runtime
   // from replacing the bridge with its own browser download.
@@ -267,6 +331,9 @@ export function start(): void {
     const saveBridge = (filename: string) => {
       // Pyodide paths are POSIX even when VS Code is running on Windows.
       const fileName = filename.split("/").pop() || filename;
+      if (restartingEditor) return;
+      const editing = window.pyxelContext?.params?.script === EDIT_SCRIPT;
+      if (editing && (filename === SNAPSHOT_PATH || window._savePyxelFile !== saveBridge)) return;
       try {
         const files = window.pyxelContext?.pyodide?.FS;
         if (!files) {
@@ -279,6 +346,7 @@ export function start(): void {
           data,
           ...(sessionId === undefined ? {} : { sessionId }),
         });
+        if (editing && fileName === window._pendingFileName) savedResource = data;
       } catch (error: unknown) {
         reportError(`Failed to save ${filename}: ${toErrorMessage(error)}`);
       }
@@ -290,14 +358,40 @@ export function start(): void {
     });
   };
 
+  // Freeze the old editor before asking for a new disk snapshot. Its saves
+  // must never be compared against the new snapshot.
+  const resetRuntime = window.resetPyxel;
+  if (resetRuntime) {
+    window.resetPyxel = async () => {
+      if (window.pyxelContext?.params?.script === EDIT_SCRIPT) {
+        if (!restartingEditor) {
+          restartingEditor = true;
+          restartDialog?.showModal();
+          // Let the Python key handler return before calling into Pyodide.
+          await Promise.resolve();
+          const dirty = savedResource === undefined || savedResource !== editorSnapshot();
+          post({ command: "restartEditor", dirty });
+        }
+      } else {
+        await resetRuntime();
+      }
+    };
+  }
+
   const runner = new PyxelRunner({
     isRuntimeLoaded: () => typeof launchPyxel !== "undefined",
     installSaveBridge,
-    launch: (script) => launchPyxel({ command: "run", script }),
+    launch: async (script) => {
+      await launchPyxel({ command: "run", script });
+      if (script === EDIT_SCRIPT) savedResource = editorSnapshot();
+    },
     reset: async (script) => {
       const context = window.pyxelContext;
       if (context) context.params.script = script;
-      await resetPyxel();
+      const applyingRestart = restartingEditor && script === EDIT_SCRIPT;
+      await resetRuntime();
+      if (script === EDIT_SCRIPT) savedResource = editorSnapshot();
+      if (applyingRestart) finishRestart();
     },
     reportFatal,
     reload: () => window.location.reload(),
@@ -322,6 +416,9 @@ export function start(): void {
     const message = event.data as HostMessage | null;
     if (!message || typeof message !== "object") return;
     switch (message.command) {
+      case "restartCancelled":
+        finishRestart();
+        break;
       case "run":
         void runner.run(RUN_SCRIPT, () => {
           saveSessionId = message.sessionId;
@@ -345,6 +442,7 @@ export function start(): void {
         });
         break;
       case "key": {
+        if (restartingEditor) break;
         const { press, release } = keySteps(message);
         press.forEach(dispatch);
         setTimeout(() => release.forEach(dispatch), KEY_RELEASE_DELAY_MS);

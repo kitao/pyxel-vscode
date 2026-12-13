@@ -29,20 +29,33 @@ function harness(runtimeDir = source) {
     showErrorMessage: vi.fn(),
     showTextDocument: vi.fn(),
   };
-  const api = { window, Uri: { file: (p: string) => p } } as unknown as Parameters<typeof copyExamples>[0];
-  return { window, copy: () => copyExamples(api, runtimeDir) };
+  const executeCommand = vi.fn();
+  const api = {
+    window, commands: { executeCommand }, Uri: { file: (p: string) => p },
+  } as unknown as Parameters<typeof copyExamples>[0];
+  return { window, executeCommand, copy: () => copyExamples(api, runtimeDir) };
 }
 
 describe("Copy Examples", () => {
-  it("copies the bundled tree byte for byte and opens the example on request", async () => {
-    const { window, copy } = harness();
-    window.showInformationMessage.mockResolvedValue("Open Hello Pyxel");
+  it("opens the copied example and runs that exact script on request", async () => {
+    const { window, executeCommand, copy } = harness();
+    window.showInformationMessage.mockResolvedValue("Run Hello Pyxel");
     await copy();
     expect(fs.readFileSync(path.join(destination, "assets", "sample.pyxres")).readUInt16BE(0)).toBe(0x504b);
     expect(fs.existsSync(path.join(destination, "cube", "c01_hello_cube.py"))).toBe(true);
     expect(fs.existsSync(path.join(destination, "99_flip_animation.py"))).toBe(false);
-    expect(window.showTextDocument).toHaveBeenCalledWith(path.join(destination, "01_hello_pyxel.py"));
+    const script = path.join(destination, "01_hello_pyxel.py");
+    expect(window.showTextDocument).toHaveBeenCalledWith(script, { preview: false });
+    expect(executeCommand).toHaveBeenCalledWith("pyxel.run", script);
     expect(window.showWarningMessage).not.toHaveBeenCalled();
+  });
+
+  it("only copies files when the notification is dismissed", async () => {
+    const { window, executeCommand, copy } = harness();
+    await copy();
+    expect(fs.existsSync(path.join(destination, "01_hello_pyxel.py"))).toBe(true);
+    expect(window.showTextDocument).not.toHaveBeenCalled();
+    expect(executeCommand).not.toHaveBeenCalled();
   });
 
   it("does nothing when the folder picker is cancelled", async () => {

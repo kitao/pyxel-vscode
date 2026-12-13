@@ -8,12 +8,21 @@ const read = (relativePath: string) =>
   fs.readFileSync(path.join(ROOT, relativePath), "utf8");
 
 const pkg = JSON.parse(read("package.json")) as {
+  contributes: { menus: Record<string, { command: string; when: string }[]> };
   devDependencies: Record<string, string>;
   engines: { vscode: string };
 };
 
 // The minimum VS Code the extension claims to support, as "major.minor".
 const supportedVersion = pkg.engines.vscode.match(/^\^(\d+\.\d+)\./)?.[1];
+
+it("offers Run on working files and suppresses the ambiguous title action in a diff", () => {
+  const menus = pkg.contributes.menus;
+  const runCondition = (menu: string) => menus[menu].find((item) => item.command === "pyxel.run")?.when;
+  const file = "resourceExtname == .py && (resourceScheme == file || resourceScheme == vscode-remote)";
+  expect(runCondition("editor/title/run")).toBe(file + " && !textCompareEditorActive");
+  expect(runCondition("explorer/context")).toBe(file);
+});
 
 describe("oldest supported VS Code", () => {
   it("is declared as a range the marketplace understands", () => {

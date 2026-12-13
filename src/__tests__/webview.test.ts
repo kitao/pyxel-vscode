@@ -3,6 +3,7 @@ import type { HostToWebviewMessage, WebviewToHostMessage } from "../messages";
 import {
   encodeBase64,
   keySteps,
+  projectError,
   PyxelRunner,
   RUNTIME_LOAD_ERROR,
   RUNTIME_START_TIMEOUT_MS,
@@ -38,6 +39,31 @@ describe("encodeBase64", () => {
 
   it("encodes an empty file", () => {
     expect(encodeBase64(new Uint8Array())).toBe("");
+  });
+});
+
+describe("projectError", () => {
+  const files = { "main.py": "", "敵 1/move.py": "" };
+  const header = "Traceback (most recent call last):\n";
+  const outer = '  File "main.py", line 4, in <module>\n    move()\n';
+  const inner = '  File "/pyxel_working_directory/敵 1/move.py", line 2, in move\n    x = speed\n        ^^^^^\n';
+  const internal = '  File "/lib/cli.py", line 10, in run\n    run()\n';
+  const reason = "NameError: name 'speed' is not defined";
+
+  it("shows the innermost project frame with Python's own explanation", () => {
+    expect(projectError(header + internal + outer + inner + internal + reason + "\n", files)).toBe(
+      'File "敵 1/move.py", line 2, in move\n    x = speed\n        ^^^^^\n' + reason
+    );
+    expect(projectError(header + '  File "main.py", line 3\n    print(\n         ^\nSyntaxError: missing )', files))
+      .toBe('File "main.py", line 3\n    print(\n         ^\nSyntaxError: missing )');
+  });
+
+  it("leaves unrecognised errors and incomplete or unrelated tracebacks intact", () => {
+    for (const message of [outer + reason, header + internal + reason, header + outer,
+      header + outer + reason + "\n\n" + header + internal + reason,
+      header + '  File "/other/main.py", line 1\n' + reason]) {
+      expect(projectError(message, files)).toBeUndefined();
+    }
   });
 });
 
@@ -184,10 +210,103 @@ describe("PyxelRunner", () => {
 });
 
 describe("Webview runtime messages", () => {
+  it("compares the current resource with its initial or saved state without saving to disk", async () => {
+    const harness = webviewHarness();
+    try {
+      const { view, post, readFile } = harness;
+      view.pyxelContext.pyodide.runPython.mockImplementation((script: string) => {
+        view._savePyxelFile!(script.match(/pyxel\.save\("(.+)"\)/)![1]);
+      });
+      await harness.send({ command: "edit", fileName: "art.pyxres", fileData: "AA==", palData: null });
+      const check = async (dirty: boolean) => {
+        await view.resetPyxel();
+        expect(post).toHaveBeenLastCalledWith({ command: "restartEditor", dirty });
+        await harness.send({ command: "restartCancelled" });
+      };
+      await check(false);
+      readFile.mockReturnValue(new Uint8Array([8]));
+      await check(true);
+      readFile.mockReturnValue(new Uint8Array([1, 2, 3]));
+      await check(false); // undo
+      expect(post.mock.calls.some(([message]) => message.command === "saved")).toBe(false);
+      readFile.mockReturnValue(new Uint8Array([9]));
+      view._savePyxelFile!("art.pyxres");
+      await check(false);
+      readFile.mockReturnValue(new Uint8Array([10]));
+      view._savePyxelFile!("capture.png");
+      await check(true);
+      await harness.send({ command: "edit", fileName: "art.pyxres", fileData: "CQ==", palData: null });
+      await check(false);
+      readFile.mockImplementation(() => { throw new Error("snapshot failed"); });
+      await check(true);
+      await harness.send({ command: "edit", fileName: "art.pyxres", fileData: null, palData: null });
+      await check(true);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("requests the saved resource before resetting the editor and leaves game restarts local", async () => {
+    const harness = webviewHarness();
+    try {
+      const edit = { command: "edit", fileName: "art.pyxres", fileData: null, palData: null } as const;
+      await harness.send(edit);
+      harness.post.mockClear();
+      const firstSave = harness.view._savePyxelFile!;
+      firstSave("art.pyxres");
+      await harness.view.resetPyxel();
+      await harness.view.resetPyxel();
+      firstSave("art.pyxres");
+      expect(harness.post.mock.calls.map(([message]) => message.command)).toEqual(["saved", "restartEditor"]);
+      expect(harness.reset).not.toHaveBeenCalled();
+      let finish = () => {};
+      harness.reset.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+      await harness.send({ ...edit, fileData: "AQID" });
+      expect(harness.view._pendingFileData).toBe("AQID");
+      expect(harness.reset).toHaveBeenCalledOnce();
+      harness.post.mockClear();
+      harness.view._savePyxelFile!("art.pyxres");
+      expect(harness.post).not.toHaveBeenCalled();
+      finish();
+      await Promise.resolve();
+      firstSave("art.pyxres");
+      expect(harness.post).not.toHaveBeenCalled();
+      harness.view._savePyxelFile!("art.pyxres");
+      expect(harness.post).toHaveBeenCalledOnce();
+
+      await harness.send({ command: "run", sessionId: 1, scriptName: "game.py", files: {} });
+      harness.post.mockClear();
+      harness.reset.mockClear();
+      await harness.view.resetPyxel();
+      expect(harness.reset).toHaveBeenCalledOnce();
+      expect(harness.post).not.toHaveBeenCalled();
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("re-enables the current editor after a failed restart", async () => {
+    const harness = webviewHarness();
+    try {
+      await harness.send({ command: "edit", fileName: "art.pyxres", fileData: null, palData: null });
+      await harness.view.resetPyxel();
+      await harness.send({ command: "restartCancelled" });
+      harness.post.mockClear();
+      harness.view._savePyxelFile!("art.pyxres");
+      expect(harness.post).toHaveBeenCalledWith({ command: "saved", fileName: "art.pyxres", data: "AQID" });
+      await harness.view.resetPyxel();
+      expect(harness.post).toHaveBeenCalledWith({ command: "restartEditor", dirty: false });
+    } finally {
+      harness.dispose();
+    }
+  });
+
   it("keeps each launch's files intact while newer requests are queued", async () => {
     let receive = (_event: { data: HostMessage }) => {};
     let finishLaunch = () => {};
+    const reset = vi.fn(async () => {});
     const view = {
+      resetPyxel: reset,
       addEventListener: (_name: string, listener: typeof receive) => {
         receive = listener;
       },
@@ -198,12 +317,10 @@ describe("Webview runtime messages", () => {
     const launch = vi.fn(() => new Promise<void>((resolve) => {
       finishLaunch = resolve;
     }));
-    const reset = vi.fn(async () => {});
     const originalConsoleError = console.error;
     const originalConsoleLog = console.log;
     vi.stubGlobal("acquireVsCodeApi", () => ({ postMessage: vi.fn() }));
     vi.stubGlobal("launchPyxel", launch);
-    vi.stubGlobal("resetPyxel", reset);
     vi.stubGlobal("window", view);
     vi.stubGlobal("document", {
       body: {}, head: {}, querySelector: () => null,
@@ -271,6 +388,30 @@ describe("Webview runtime messages", () => {
     }
   });
 
+  it("shortens only the matching game overlay and keeps the complete traceback in Output", async () => {
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    const harness = webviewHarness();
+    try {
+      await harness.send({ command: "run", sessionId: 1, scriptName: "game.py", files: { "game.py": "" } });
+      const message = 'Traceback (most recent call last):\n  File "game.py", line 1\nValueError: <bad>\n';
+      const overlay = { textContent: "", scrollTop: 99 };
+      Object.assign(document, { getElementById: () => overlay });
+      console.error(message);
+      overlay.textContent = message;
+      await Promise.resolve();
+      expect(overlay).toEqual({ textContent: 'File "game.py", line 1\nValueError: <bad>', scrollTop: 0 });
+      expect(harness.post).toHaveBeenLastCalledWith({ command: "log", message });
+      console.error(message);
+      overlay.textContent = "newer error";
+      await Promise.resolve();
+      expect(overlay.textContent).toBe("newer error");
+      expect(harness.post).toHaveBeenLastCalledWith({ command: "error", message });
+    } finally {
+      harness.dispose();
+      quiet.mockRestore();
+    }
+  });
+
   it("forwards standard output without treating it as an error", () => {
     const quiet = vi.spyOn(console, "log").mockImplementation(() => {});
     const harness = webviewHarness();
@@ -289,22 +430,27 @@ function webviewHarness() {
   let receive = (_event: { data: HostMessage }) => {};
   const post = vi.fn<(message: WebviewMessage) => void>();
   const readFile = vi.fn(() => new Uint8Array([1, 2, 3]));
+  const reset = vi.fn(async () => {});
   const view = {
+    resetPyxel: reset as Window["resetPyxel"],
+    _pendingFileData: undefined as Window["_pendingFileData"],
     addEventListener: (_name: string, listener: typeof receive) => { receive = listener; },
-    pyxelContext: { params: { script: "" }, pyodide: { FS: { readFile } } },
+    pyxelContext: { params: { script: "" }, pyodide: { FS: { readFile }, runPython: vi.fn() } },
     _savePyxelFile: undefined as Window["_savePyxelFile"],
   };
   const originalConsoleError = console.error;
   const originalConsoleLog = console.log;
   vi.stubGlobal("acquireVsCodeApi", () => ({ postMessage: post }));
-  vi.stubGlobal("launchPyxel", vi.fn(async () => {}));
-  vi.stubGlobal("resetPyxel", vi.fn(async () => {}));
+  vi.stubGlobal("launchPyxel", ({ script }: { script: string }) => {
+    view.pyxelContext.params.script = script;
+    return Promise.resolve();
+  });
   vi.stubGlobal("window", view);
   vi.stubGlobal("document", { body: {}, head: {}, querySelector: () => null });
   vi.stubGlobal("MutationObserver", class { observe() {} });
   start();
   return {
-    post, readFile, view,
+    post, readFile, reset, view,
     async send(message: HostMessage) {
       receive({ data: message });
       await new Promise((resolve) => setTimeout(resolve, 0));

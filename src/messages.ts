@@ -7,10 +7,12 @@ export type HostToWebviewMessage =
     palData: string | null;
   }
   | { command: "play"; fileName: string; fileData: string }
+  | { command: "restartCancelled" }
   | { command: "key"; code: string; key: string; shift: boolean };
 
 export type WebviewToHostMessage =
   | { command: "ready" }
+  | { command: "restartEditor"; dirty: boolean }
   | { command: "title"; title: string }
   | { command: "error"; message: string }
   | { command: "log"; message: string }
@@ -24,7 +26,10 @@ export function parseWebviewMessage(
   const m = msg as Record<string, unknown>;
   switch (m.command) {
     case "ready":
-      return { command: "ready" };
+      return { command: m.command };
+    case "restartEditor":
+      if (typeof m.dirty !== "boolean") return undefined;
+      return { command: m.command, dirty: m.dirty };
     case "title": {
       if (typeof m.title !== "string") return undefined;
       return { command: "title", title: m.title };

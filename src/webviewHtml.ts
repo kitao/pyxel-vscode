@@ -24,6 +24,17 @@ export function getWebviewHtml(assetBase: string, cspSource: string): string {
     #pyxel-prompt {
       display: none !important;
     }
+    #pyxel-error-overlay {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      line-height: 1.5;
+    }
+    #pyxel-restarting {
+      color: var(--vscode-editor-foreground);
+      background: var(--vscode-editor-background);
+      font: var(--vscode-font-size) var(--vscode-font-family);
+      border: 1px solid var(--vscode-panel-border, transparent);
+    }
     #pyxel-error {
       display: none;
       padding: 16px;
@@ -49,6 +60,7 @@ export function getWebviewHtml(assetBase: string, cspSource: string): string {
 </head>
 <body>
   <div id="pyxel-error" role="alert"></div>
+  <dialog id="pyxel-restarting" aria-label="Reloading resource">Reloading resource…</dialog>
   <script nonce="${nonce}" src="${assetBase}/runtime/pyxel.js"></script>
   <script type="module" nonce="${nonce}" src="${assetBase}/main.js"></script>
 </body>

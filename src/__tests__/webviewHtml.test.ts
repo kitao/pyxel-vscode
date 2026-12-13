@@ -10,6 +10,7 @@ describe("getWebviewHtml", () => {
     expect([...html.matchAll(/<script[^>]+src="([^"]+)"/g)].map((m) => m[1]))
       .toEqual([`${base}/runtime/pyxel.js`, `${base}/main.js`]);
     expect(html).toContain('id="pyxel-error" role="alert"');
+    expect(html).toContain('<dialog id="pyxel-restarting"');
   });
 
   it("uses VS Code's resource policy and a fresh nonce for the scripts", () => {

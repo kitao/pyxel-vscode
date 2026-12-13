@@ -88,7 +88,10 @@ describe("PyxelWebviewManager", () => {
     const manager = new PyxelWebviewManager(outputChannel, assets);
     const harness = createPanel();
     const onSaved = vi.fn();
-    manager.initialize(harness.panel, vi.fn(), onSaved, "my\\resource.pyxres");
+    const restart = vi.fn();
+    manager.initialize(harness.panel, vi.fn(), onSaved, { fileName: "my\\resource.pyxres", restart });
+    harness.message({ command: "restartEditor", dirty: true });
+    expect(restart).toHaveBeenCalledWith(true);
     harness.message({ command: "saved", fileName: "my\\resource.pyxres", data: "AA==" });
     harness.message({ command: "saved", fileName: "other\\file.pyxres", data: "AA==" });
     expect(onSaved).toHaveBeenCalledOnce();

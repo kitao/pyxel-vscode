@@ -4,7 +4,7 @@ type CommandHandler = (...args: unknown[]) => unknown;
 
 const vscodeState = vi.hoisted(() => ({
   activeTextEditor: undefined as
-    | { document: { fileName: string } }
+    | { document: { uri: { scheme: string; fsPath: string } } }
     | undefined,
   commandHandlers: new Map<string, CommandHandler>(),
   createWebviewPanel: vi.fn(),
@@ -16,7 +16,7 @@ const vscodeState = vi.hoisted(() => ({
     isDirty: boolean;
     isUntitled: boolean;
     save: () => Promise<boolean>;
-    uri: { fsPath: string };
+    uri: { scheme: string; fsPath: string };
   }>,
 }));
 
@@ -100,15 +100,31 @@ describe("activation", () => {
 });
 
 describe("Pyxel: Run", () => {
+  it.each(["argument", "active editor"])("rejects a Git revision from the %s before saving or running", async (source) => {
+    const uri = { scheme: "git", fsPath: "/project/game.py" };
+    const workingUri = { ...uri, scheme: "file" };
+    const save = vi.fn().mockResolvedValue(true);
+    vscodeState.textDocuments = [{
+      fileName: uri.fsPath, uri: workingUri, isDirty: true, isUntitled: false, save,
+    }];
+    vscodeState.activeTextEditor = { document: { uri: source === "argument" ? workingUri : uri } };
+    activateExtension();
+
+    await vscodeState.commandHandlers.get("pyxel.run")!(source === "argument" ? uri : undefined);
+    expect(vscodeState.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining("working copy"));
+    expect(save).not.toHaveBeenCalled();
+    expect(vscodeState.createWebviewPanel).not.toHaveBeenCalled();
+  });
+
   it("does not run when a project file cannot be saved", async () => {
     const fileName = "/project/game.py";
-    vscodeState.activeTextEditor = { document: { fileName } };
+    vscodeState.activeTextEditor = { document: { uri: { scheme: "file", fsPath: fileName } } };
     vscodeState.textDocuments = [{
       fileName,
       isDirty: true,
       isUntitled: false,
       save: vi.fn().mockResolvedValue(false),
-      uri: { fsPath: fileName },
+      uri: { scheme: "file", fsPath: fileName },
     }];
     activateExtension();
 
@@ -122,13 +138,13 @@ describe("Pyxel: Run", () => {
 
   it("reports an error when saving a project file throws", async () => {
     const fileName = "/project/game.py";
-    vscodeState.activeTextEditor = { document: { fileName } };
+    vscodeState.activeTextEditor = { document: { uri: { scheme: "file", fsPath: fileName } } };
     vscodeState.textDocuments = [{
       fileName,
       isDirty: true,
       isUntitled: false,
       save: vi.fn().mockRejectedValue(new Error("disk full")),
-      uri: { fsPath: fileName },
+      uri: { scheme: "file", fsPath: fileName },
     }];
     activateExtension();
 

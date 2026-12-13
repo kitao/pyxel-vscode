@@ -37,12 +37,12 @@ export async function copyExamples(
     if (staged) fs.rmSync(staged, { recursive: true, force: true });
   }
 
-  const choice = await api.window.showInformationMessage(
-    "Copied the Pyxel examples.", "Open Hello Pyxel"
-  );
-  if (choice) {
-    await api.window.showTextDocument(api.Uri.file(path.join(destination, "01_hello_pyxel.py")));
-  }
+  const run = "Run Hello Pyxel";
+  const choice = await api.window.showInformationMessage("Copied the Pyxel examples.", run);
+  if (choice !== run) return;
+  const script = api.Uri.file(path.join(destination, "01_hello_pyxel.py"));
+  await api.window.showTextDocument(script, { preview: false });
+  await api.commands.executeCommand("pyxel.run", script);
 }
 
 async function extractExamples(runtimeDir: string, destination: string): Promise<void> {

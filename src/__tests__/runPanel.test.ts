@@ -37,6 +37,10 @@ import { RunPanelController } from "../runPanel";
 
 let tmpDir: string;
 
+function fileUri(fsPath: string): vscode.Uri {
+  return { scheme: "file", fsPath } as vscode.Uri;
+}
+
 beforeEach(() => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pyxel-run-test-"));
   vscodeState.autoReload = true;
@@ -101,7 +105,7 @@ describe("RunPanelController", () => {
     fs.writeFileSync(scriptPath, "print('hello')");
     const harness = createHarness();
 
-    await harness.controller.run({ fsPath: scriptPath } as vscode.Uri);
+    await harness.controller.run(fileUri(scriptPath));
 
     expect(harness.post).not.toHaveBeenCalled();
     expect(harness.panel.reveal).not.toHaveBeenCalled();
@@ -123,8 +127,8 @@ describe("RunPanelController", () => {
     const last = path.join(tmpDir, "last.py");
     for (const script of [first, last]) fs.writeFileSync(script, "pass");
     const harness = createHarness();
-    await harness.controller.run({ fsPath: first } as vscode.Uri);
-    await harness.controller.run({ fsPath: last } as vscode.Uri);
+    await harness.controller.run(fileUri(first));
+    await harness.controller.run(fileUri(last));
     expect(harness.post).not.toHaveBeenCalled();
     harness.ready();
     expect(harness.post).toHaveBeenCalledExactlyOnceWith(
@@ -140,10 +144,10 @@ describe("RunPanelController", () => {
       fs.writeFileSync(file, "pass");
     }
     const harness = createHarness();
-    await harness.controller.run({ fsPath: first } as vscode.Uri);
+    await harness.controller.run(fileUri(first));
     harness.ready();
     const firstId = (harness.post.mock.calls[0][1] as { sessionId: number }).sessionId;
-    await harness.controller.run({ fsPath: second } as vscode.Uri);
+    await harness.controller.run(fileUri(second));
     const secondId = (harness.post.mock.calls[1][1] as { sessionId: number }).sessionId;
     expect(firstId).not.toBe(secondId);
     harness.saved("old.png", "AA==", firstId);
@@ -160,7 +164,7 @@ describe("RunPanelController", () => {
     const scriptPath = path.join(tmpDir, "game.py");
     fs.writeFileSync(scriptPath, "pass");
     const harness = createHarness();
-    await harness.controller.run({ fsPath: scriptPath } as vscode.Uri);
+    await harness.controller.run(fileUri(scriptPath));
     harness.ready();
     harness.post.mockClear();
 
@@ -178,11 +182,11 @@ describe("RunPanelController", () => {
     fs.writeFileSync(first, "pass");
     fs.writeFileSync(second, "pass");
     const harness = createHarness();
-    await harness.controller.run({ fsPath: first } as vscode.Uri);
+    await harness.controller.run(fileUri(first));
     harness.ready();
     harness.post.mockClear();
 
-    await harness.controller.run({ fsPath: second } as vscode.Uri);
+    await harness.controller.run(fileUri(second));
 
     expect(vscodeState.createWebviewPanel).toHaveBeenCalledOnce();
     expect(harness.panel.title).toBe("Pyxel — second.py");
@@ -198,7 +202,7 @@ describe("RunPanelController", () => {
     const scriptPath = path.join(tmpDir, "game.py");
     fs.writeFileSync(scriptPath, "pass");
     const harness = createHarness();
-    await harness.controller.run({ fsPath: scriptPath } as vscode.Uri);
+    await harness.controller.run(fileUri(scriptPath));
     harness.ready();
     harness.post.mockClear();
     harness.dispose();
@@ -215,7 +219,7 @@ describe("RunPanelController", () => {
     const scriptPath = path.join(tmpDir, "game.py");
     fs.writeFileSync(scriptPath, "pass");
     const harness = createHarness();
-    await harness.controller.run({ fsPath: scriptPath } as vscode.Uri);
+    await harness.controller.run(fileUri(scriptPath));
     harness.ready();
     harness.post.mockClear();
 
@@ -236,13 +240,13 @@ describe("RunPanelController", () => {
     vscodeState.textDocuments = [{
       isDirty: true,
       isUntitled: false,
-      uri: { fsPath: first },
+      uri: fileUri(first),
       save: () => new Promise<boolean>((resolve) => { finishSave = resolve; }),
     } as unknown as vscode.TextDocument];
     const harness = createHarness();
 
-    const pending = harness.controller.run({ fsPath: first } as vscode.Uri);
-    await harness.controller.run({ fsPath: second } as vscode.Uri);
+    const pending = harness.controller.run(fileUri(first));
+    await harness.controller.run(fileUri(second));
     harness.ready();
     harness.post.mockClear();
     finishSave(true);
@@ -258,11 +262,11 @@ describe("RunPanelController", () => {
     vscodeState.textDocuments = [{
       isDirty: true,
       isUntitled: false,
-      uri: { fsPath: script },
+      uri: fileUri(script),
       save: () => new Promise<boolean>((resolve) => { finishSave = resolve; }),
     } as unknown as vscode.TextDocument];
     const harness = createHarness();
-    const pending = harness.controller.run({ fsPath: script } as vscode.Uri);
+    const pending = harness.controller.run(fileUri(script));
     harness.controller.dispose();
     finishSave(true);
     await pending;
@@ -272,7 +276,7 @@ describe("RunPanelController", () => {
 
   it("reports a missing entry script without resetting the game", async () => {
     const harness = createHarness();
-    await harness.controller.run({ fsPath: path.join(tmpDir, "missing.py") } as vscode.Uri);
+    await harness.controller.run(fileUri(path.join(tmpDir, "missing.py")));
     harness.ready();
 
     expect(vscodeState.createWebviewPanel).not.toHaveBeenCalled();
@@ -291,14 +295,14 @@ describe("RunPanelController", () => {
       fs.writeFileSync(script, "pass");
       fs.writeFileSync(resource, "data");
       const harness = createHarness();
-      await harness.controller.run({ fsPath: script } as vscode.Uri);
+      await harness.controller.run(fileUri(script));
       harness.ready();
       harness.post.mockClear();
 
       let finishSave = (_saved: boolean) => {};
       vscodeState.textDocuments = [
         {
-          isDirty: true, isUntitled: false, uri: { fsPath: script },
+          isDirty: true, isUntitled: false, uri: fileUri(script),
           save: () => {
             harness.controller.handleFileSave(script);
             if (saved === "throw") throw new Error("save failed");
@@ -308,7 +312,7 @@ describe("RunPanelController", () => {
           },
         },
         {
-          isDirty: true, isUntitled: false, uri: { fsPath: resource },
+          isDirty: true, isUntitled: false, uri: fileUri(resource),
           save: () => new Promise<boolean>((resolve) => {
             finishSave = (result) => {
               harness.controller.handleFileSave(resource);
@@ -319,7 +323,7 @@ describe("RunPanelController", () => {
       ] as unknown as vscode.TextDocument[];
       // Run must also cancel a reload already scheduled by an earlier save.
       harness.controller.handleFileSave(resource);
-      const pending = harness.controller.run({ fsPath: script } as vscode.Uri);
+      const pending = harness.controller.run(fileUri(script));
       await vi.advanceTimersByTimeAsync(250);
       expect(harness.post).not.toHaveBeenCalled();
 

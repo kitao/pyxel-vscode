@@ -22,8 +22,7 @@ export class PyxelWebviewManager {
     panel: vscode.WebviewPanel,
     onReady: () => void,
     onSaved?: (fileName: string, data: string, sessionId?: number) => void,
-    // The host already owns this exact resource path; it may contain a POSIX backslash.
-    resourceFileName?: string
+    resourceEditor?: { fileName: string; restart: (dirty: boolean) => void }
   ): void {
     const webview = panel.webview;
     webview.options = { enableScripts: true, localResourceRoots: [this.assets] };
@@ -51,6 +50,9 @@ export class PyxelWebviewManager {
         case "ready":
           onReady();
           break;
+        case "restartEditor":
+          resourceEditor?.restart(message.dirty);
+          break;
         case "title":
           panel.title = message.title;
           break;
@@ -62,7 +64,7 @@ export class PyxelWebviewManager {
           break;
         case "saved":
           if (!onSaved) break;
-          if (message.fileName !== resourceFileName && !isSafeFileName(message.fileName)) {
+          if (message.fileName !== resourceEditor?.fileName && !isSafeFileName(message.fileName)) {
             this.outputChannel.appendLine(
               `Ignored save request with unsafe file name: ${message.fileName}`
             );

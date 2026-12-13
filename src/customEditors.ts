@@ -2,7 +2,6 @@ import * as vscode from "vscode";
 import * as fs from "fs";
 import * as path from "path";
 import { saveCapture, writeResource } from "./fileOutput";
-import type { HostToWebviewMessage } from "./messages";
 import { PyxelWebviewManager } from "./pyxelWebview";
 import { toErrorMessage } from "./utils";
 
@@ -25,21 +24,32 @@ export class PyxelFileProvider implements vscode.CustomReadonlyEditorProvider {
     panel: vscode.WebviewPanel,
     _token: vscode.CancellationToken
   ): void {
+    if (document.uri.scheme !== "file") {
+      panel.webview.html = "<p>Open the working copy of this file in Explorer to use Pyxel.</p>";
+      return;
+    }
     const filePath = document.uri.fsPath;
+    const fileName = path.basename(filePath);
     const isResource = path.extname(filePath).toLowerCase() === ".pyxres";
     const directory = path.dirname(filePath);
     let baseline: string | null | undefined;
     let conflict: { data: string } | undefined;
-    panel.onDidDispose(() => { conflict = undefined; });
+    // Keep the outcome until the next save, even if the error notification
+    // has not reached the user by the time their restart request arrives.
+    let lastSave: Promise<boolean> | undefined;
+    let page = 0;
+    const invalidatePage = () => {
+      page++;
+      conflict = undefined;
+      lastSave = undefined;
+      baseline = undefined;
+    };
+    panel.onDidDispose(invalidatePage);
 
-    const saveResource = async (data: string): Promise<void> => {
-      if (conflict) {
-        conflict.data = data;
-        return;
-      }
+    const saveResource = async (data: string): Promise<boolean> => {
       if (baseline === undefined) {
         vscode.window.showErrorMessage("The resource has not loaded. Reopen it before saving.");
-        return;
+        return false;
       }
       let pending: { data: string } | undefined;
       try {
@@ -48,86 +58,104 @@ export class PyxelFileProvider implements vscode.CustomReadonlyEditorProvider {
           pending = { data };
           conflict = pending;
           const choice = await vscode.window.showWarningMessage(
-            `${path.basename(filePath)} changed on disk. Overwrite it with the editor contents?`,
+            `${fileName} changed on disk. Overwrite it with the editor contents?`,
             { modal: true },
             "Overwrite"
           );
-          if (conflict !== pending || choice !== "Overwrite") return;
+          if (conflict !== pending || choice !== "Overwrite") return false;
           data = pending.data;
           if (readBase64(filePath) !== current) {
             vscode.window.showErrorMessage("The resource changed again while confirming. Save again to review the latest conflict.");
-            return;
+            return false;
           }
         }
-        if (writeResource(filePath, data)) {
-          baseline = data;
-          this.onResourceSaved(filePath);
-        }
+        if (!writeResource(filePath, data)) return false;
+        baseline = data;
+        this.onResourceSaved(filePath);
+        return true;
       } catch (error: unknown) {
         vscode.window.showErrorMessage(
-          `Failed to save ${path.basename(filePath)}: ${toErrorMessage(error)}`
+          `Failed to save ${fileName}: ${toErrorMessage(error)}`
         );
+        return false;
       } finally {
         if (conflict === pending) conflict = undefined;
       }
     };
 
+    const cancelRestart = () => this.webviews.post(panel.webview, { command: "restartCancelled" });
+    const load = async (restart: boolean): Promise<void> => {
+      const requestedPage = page;
+      this.webviews.resetErrorState(panel.webview);
+      try {
+        if (isResource) {
+          const fileData = readBase64(filePath);
+          const palData = readBase64(filePath.replace(/\.pyxres$/i, ".pyxpal"));
+          this.webviews.post(panel.webview, { command: "edit", fileName, fileData, palData });
+          baseline = fileData;
+          lastSave = undefined;
+        } else {
+          const fileData = fs.readFileSync(filePath).toString("base64");
+          this.webviews.post(panel.webview, { command: "play", fileName, fileData });
+        }
+      } catch (error: unknown) {
+        const message = `Failed to read ${fileName}: ${toErrorMessage(error)}`;
+        if (restart) {
+          cancelRestart();
+          vscode.window.showErrorMessage(message);
+        } else if (await vscode.window.showErrorMessage(message, "Retry") === "Retry" && page === requestedPage) {
+          await load(false);
+        }
+      }
+    };
+
+    const restart = async (dirty: boolean): Promise<void> => {
+      const requestedPage = page;
+      const waitingForOverwrite = conflict !== undefined;
+      const saved = !lastSave || await lastSave;
+      if (page !== requestedPage) return;
+      // Cancelling an overwrite also cancels a restart queued behind it.
+      if (waitingForOverwrite && !saved) return cancelRestart();
+      if (!saved || dirty) {
+        const discard = "Discard and Reload";
+        const choice = await vscode.window.showWarningMessage(
+          `Discard unsaved changes to ${fileName}?`, { modal: true }, discard
+        );
+        if (page !== requestedPage) return;
+        if (choice !== discard) return cancelRestart();
+      }
+      await load(true);
+    };
+
     this.webviews.initialize(
       panel,
       () => {
-        if (isResource) {
-          conflict = undefined;
-          baseline = undefined;
-          this.send(panel, filePath, () => {
-            const fileData = readBase64(filePath);
-            const palData = readBase64(filePath.replace(/\.pyxres$/i, ".pyxpal"));
-            baseline = fileData;
-            return { command: "edit", fileName: path.basename(filePath), fileData, palData };
-          });
-        } else {
-          this.sendPlayMessage(panel, filePath);
-        }
+        invalidatePage();
+        void load(false);
       },
-      (fileName, data) => {
-        if (isResource && fileName === path.basename(filePath)) {
-          void saveResource(data);
+      (savedName, data) => {
+        if (isResource && savedName === fileName) {
+          if (conflict) {
+            conflict.data = data;
+            return;
+          }
+          lastSave = saveResource(data);
           return;
         }
-        saveCapture(directory, fileName, data);
+        saveCapture(directory, savedName, data);
       },
-      isResource ? path.basename(filePath) : undefined
+      isResource ? { fileName, restart: (dirty) => { void restart(dirty); } } : undefined
     );
-  }
-
-  private sendPlayMessage(panel: vscode.WebviewPanel, filePath: string): void {
-    this.send(panel, filePath, () => ({
-      command: "play",
-      fileName: path.basename(filePath),
-      fileData: fs.readFileSync(filePath).toString("base64"),
-    }));
-  }
-
-  // Reading happens inside the callback so a failure never reaches the Webview.
-  private send(
-    panel: vscode.WebviewPanel,
-    filePath: string,
-    build: () => HostToWebviewMessage
-  ): void {
-    this.webviews.resetErrorState(panel.webview);
-    try {
-      this.webviews.post(panel.webview, build());
-    } catch (error: unknown) {
-      vscode.window.showErrorMessage(
-        `Failed to read ${path.basename(filePath)}: ${toErrorMessage(error)}`
-      );
-    }
   }
 }
 
 function readBase64(filePath: string): string | null {
-  return fs.existsSync(filePath)
-    ? fs.readFileSync(filePath).toString("base64")
-    : null;
+  try {
+    return fs.readFileSync(filePath).toString("base64");
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
 }
 
 export async function createResource(): Promise<void> {

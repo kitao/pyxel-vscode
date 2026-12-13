@@ -47,9 +47,12 @@ export class RunPanelController {
   }
 
   async run(uri?: vscode.Uri): Promise<void> {
-    const filePath =
-      uri?.fsPath ??
-      vscode.window.activeTextEditor?.document.fileName;
+    const target = uri ?? vscode.window.activeTextEditor?.document.uri;
+    if (target && target.scheme !== "file") {
+      vscode.window.showErrorMessage("Open the working copy of the script in Explorer to run it with Pyxel.");
+      return;
+    }
+    const filePath = target?.fsPath;
     if (!isPyxelRunnable(filePath)) {
       vscode.window.showErrorMessage("Open a .py file to run with Pyxel.");
       return;
@@ -186,6 +189,7 @@ export class RunPanelController {
       (document) =>
         document.isDirty &&
         !document.isUntitled &&
+        document.uri.scheme === "file" &&
         isWatchedFile(document.uri.fsPath, directory)
     );
     // A rejected save must not leave sibling saves firing reload events later.

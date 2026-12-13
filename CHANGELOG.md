@@ -1,3 +1,11 @@
+## 1.1.3
+
+- Open and run Hello Pyxel directly from the notification after copying examples.
+- Show the relevant Python error in the game and keep the complete traceback in Output.
+- Protect unsaved resource edits when reloading, including during a save conflict.
+- Prevent Git revisions from running or saving over the working file.
+- Keep the Python import path from growing on every reload.
+
 ## 1.1.2
 
 - Update the bundled Pyxel Web runtime and official examples to 3.0.6

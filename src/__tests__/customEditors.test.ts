@@ -43,8 +43,10 @@ afterEach(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-function createHarness(filePath: string) {
+function createHarness(filePath: string, scheme = "file") {
   let readyHandler = () => {};
+  let restartHandler: (dirty: boolean) => void = () => {};
+  let disposeHandler = () => {};
   let savedHandler: (fileName: string, data: string) => void = () => {};
   const post = vi.fn();
   const resetErrorState = vi.fn();
@@ -52,20 +54,25 @@ function createHarness(filePath: string) {
     initialize: vi.fn((
       _panel: vscode.WebviewPanel,
       onReady: () => void,
-      onSaved: (fileName: string, data: string) => void
+      onSaved: (fileName: string, data: string) => void,
+      resourceEditor?: { restart: (dirty: boolean) => void }
     ) => {
       readyHandler = onReady;
       savedHandler = onSaved;
+      if (resourceEditor) restartHandler = resourceEditor.restart;
     }),
     post,
     resetErrorState,
   } as unknown as PyxelWebviewManager;
   const onResourceSaved = vi.fn();
   const provider = new PyxelFileProvider(webviews, onResourceSaved);
-  const panel = { onDidDispose: vi.fn(), webview: {} } as unknown as vscode.WebviewPanel;
+  const panel = {
+    onDidDispose: (handler: () => void) => { disposeHandler = handler; },
+    webview: {},
+  } as unknown as vscode.WebviewPanel;
 
   provider.resolveCustomEditor(
-    { uri: { fsPath: filePath } } as unknown as vscode.CustomDocument,
+    { uri: { scheme, fsPath: filePath } } as unknown as vscode.CustomDocument,
     panel,
     {} as vscode.CancellationToken
   );
@@ -76,6 +83,8 @@ function createHarness(filePath: string) {
     post,
     provider,
     ready: () => readyHandler(),
+    restart: (dirty = false) => restartHandler(dirty),
+    dispose: () => disposeHandler(),
     resetErrorState,
     save: (fileName: string, data: string) => savedHandler(fileName, data),
   };
@@ -84,6 +93,20 @@ function createHarness(filePath: string) {
 const base64 = (text: string) => Buffer.from(text).toString("base64");
 
 describe("Pyxel Editor (.pyxres)", () => {
+  it.each(["art.pyxres", "game.pyxapp"])("leaves the working file alone for a Git revision of %s", (name) => {
+    const filePath = path.join(tmpDir, name);
+    fs.writeFileSync(filePath, "working copy");
+    const harness = createHarness(filePath, "git");
+
+    expect(harness.panel.webview.html).toContain("Open the working copy");
+    harness.ready();
+    harness.save(name, base64("changed"));
+    harness.save("capture.png", base64("capture"));
+    expect(harness.post).not.toHaveBeenCalled();
+    expect(fs.readFileSync(filePath, "utf8")).toBe("working copy");
+    expect(fs.readdirSync(tmpDir)).toEqual([name]);
+  });
+
   it("sends the resource and the palette beside it", () => {
     const filePath = path.join(tmpDir, "game.pyxres");
     fs.writeFileSync(filePath, "resource");
@@ -156,6 +179,9 @@ describe("Pyxel Editor (.pyxres)", () => {
     );
     expect(fs.readFileSync(filePath, "utf8")).toBe("external");
     expect(harness.onResourceSaved).not.toHaveBeenCalled();
+    harness.ready();
+    expect(harness.post).toHaveBeenLastCalledWith(harness.panel.webview,
+      expect.objectContaining({ command: "edit", fileData: base64("external") }));
   });
 
   it("allows a confirmed overwrite and refreshes the baseline for later saves", async () => {
@@ -225,6 +251,9 @@ describe("Pyxel Editor (.pyxres)", () => {
     expect(fs.readFileSync(filePath, "utf8")).toBe("first");
     vi.mocked(writeResource).mockReturnValueOnce(false);
     harness.save("new.pyxres", base64("failed"));
+    harness.ready();
+    expect(harness.post).toHaveBeenLastCalledWith(harness.panel.webview,
+      expect.objectContaining({ command: "edit", fileData: base64("first") }));
     harness.save("new.pyxres", base64("retry"));
     expect(fs.readFileSync(filePath, "utf8")).toBe("retry");
     expect(vscodeState.showWarningMessage).not.toHaveBeenCalled();
@@ -238,6 +267,168 @@ describe("Pyxel Editor (.pyxres)", () => {
     harness.save("game.pyxres", base64("replacement"));
     expect(fs.readFileSync(filePath, "utf8")).toBe("original");
     expect(vscodeState.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining("has not loaded"));
+  });
+
+  it.each([
+    { choice: "Overwrite", expected: "second" },
+    { choice: undefined, expected: "external" },
+  ])("waits for the overwrite decision before restarting ($expected)", async ({ choice, expected }) => {
+    const name = "art.pyxres";
+    const file = path.join(tmpDir, name);
+    fs.writeFileSync(file, "initial");
+    const harness = createHarness(file);
+    harness.ready();
+    fs.writeFileSync(file, "external");
+    let decide = (_choice: string | undefined) => {};
+    vscodeState.showWarningMessage.mockImplementation(() => new Promise((resolve) => { decide = resolve; }));
+    harness.save(name, base64("first"));
+    harness.save(name, base64("second"));
+    harness.restart();
+    expect(harness.post).toHaveBeenCalledTimes(1);
+    decide(choice);
+    const response = choice
+      ? { command: "edit", fileName: name, fileData: base64(expected), palData: null }
+      : { command: "restartCancelled" };
+    await vi.waitFor(() => expect(harness.post).toHaveBeenLastCalledWith(harness.panel.webview, response));
+    expect(fs.readFileSync(file, "utf8")).toBe(expected);
+    expect(vscodeState.showWarningMessage).toHaveBeenCalledOnce();
+    if (!choice) {
+      vscodeState.showWarningMessage.mockResolvedValueOnce("Discard and Reload");
+      harness.restart();
+      await vi.waitFor(() => expect(harness.post).toHaveBeenLastCalledWith(harness.panel.webview,
+        expect.objectContaining({ command: "edit", fileData: base64("external") })));
+    }
+  });
+
+  it.each([false, true])("protects unsaved edits on reload (previous save: %s)", async (previousSave) => {
+    const name = "art.pyxres";
+    const file = path.join(tmpDir, name);
+    const harness = createHarness(file);
+    harness.ready();
+    if (previousSave) harness.save(name, base64("saved"));
+    harness.restart(true);
+    await vi.waitFor(() => expect(harness.post).toHaveBeenLastCalledWith(
+      harness.panel.webview, { command: "restartCancelled" }
+    ));
+    expect(vscodeState.showWarningMessage).toHaveBeenCalledOnce();
+    expect(fs.existsSync(file)).toBe(previousSave);
+    vscodeState.showWarningMessage.mockResolvedValueOnce("Discard and Reload");
+    harness.restart(true);
+    await vi.waitFor(() => expect(harness.post).toHaveBeenLastCalledWith(
+      harness.panel.webview,
+      { command: "edit", fileName: name, fileData: previousSave ? base64("saved") : null, palData: null }
+    ));
+    expect(vscodeState.showWarningMessage).toHaveBeenCalledTimes(2);
+    harness.restart();
+    expect(harness.post).toHaveBeenCalledTimes(4);
+    expect(vscodeState.showWarningMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it("protects changes made after a save that is still awaiting overwrite approval", async () => {
+    const name = "art.pyxres";
+    const file = path.join(tmpDir, name);
+    const harness = createHarness(file);
+    harness.ready();
+    fs.writeFileSync(file, "external");
+    vscodeState.showWarningMessage.mockResolvedValueOnce("Overwrite");
+    harness.save(name, base64("saved"));
+    harness.restart(true);
+    await vi.waitFor(() => expect(harness.post).toHaveBeenLastCalledWith(
+      harness.panel.webview, { command: "restartCancelled" }
+    ));
+    expect(vscodeState.showWarningMessage).toHaveBeenCalledTimes(2);
+    expect(fs.readFileSync(file, "utf8")).toBe("saved");
+  });
+
+  it("ignores a stale discard decision after the editor reopens", async () => {
+    const harness = createHarness(path.join(tmpDir, "art.pyxres"));
+    harness.ready();
+    vscodeState.showWarningMessage.mockResolvedValueOnce("Discard and Reload");
+    harness.restart(true);
+    harness.ready();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(harness.post).toHaveBeenCalledTimes(2);
+  });
+
+  it("abandons a pending restart and confirmation when the panel closes", async () => {
+    const name = "art.pyxres";
+    const file = path.join(tmpDir, name);
+    fs.writeFileSync(file, "initial");
+    const harness = createHarness(file);
+    harness.ready();
+    fs.writeFileSync(file, "external");
+    let decide = () => {};
+    vscodeState.showWarningMessage.mockImplementation(() => new Promise((resolve) => { decide = () => resolve("Overwrite"); }));
+    harness.save(name, base64("mine"));
+    harness.restart();
+    harness.dispose();
+    decide();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(harness.post).toHaveBeenCalledOnce();
+    expect(fs.readFileSync(file, "utf8")).toBe("external");
+  });
+
+  it.each([undefined, "Discard and Reload"])("requires a decision before losing a failed save (%s)", async (choice) => {
+    const name = "art.pyxres";
+    const file = path.join(tmpDir, name);
+    fs.writeFileSync(file, "original");
+    const harness = createHarness(file);
+    harness.ready();
+    vi.mocked(writeResource).mockReturnValueOnce(false);
+    harness.save(name, base64("mine"));
+    // Save and restart arrive in separate extension-host turns.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    vscodeState.showWarningMessage.mockResolvedValueOnce(choice);
+    harness.restart();
+    await vi.waitFor(() => expect(harness.post).toHaveBeenCalledTimes(2));
+    expect(vscodeState.showWarningMessage).toHaveBeenCalledWith(
+      "Discard unsaved changes to art.pyxres?", { modal: true }, "Discard and Reload"
+    );
+    expect(harness.post).toHaveBeenLastCalledWith(harness.panel.webview,
+      choice ? expect.objectContaining({ command: "edit", fileData: base64("original") }) : { command: "restartCancelled" });
+    expect(fs.readFileSync(file, "utf8")).toBe("original");
+    harness.save(name, base64("new save"));
+    expect(fs.readFileSync(file, "utf8")).toBe("new save");
+    harness.restart();
+    await vi.waitFor(() => expect(harness.post).toHaveBeenCalledTimes(3));
+    expect(vscodeState.showWarningMessage).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the editor and its previous baseline when reloading the palette fails", async () => {
+    const name = "art.pyxres";
+    const file = path.join(tmpDir, name);
+    fs.writeFileSync(file, "initial");
+    const harness = createHarness(file);
+    harness.ready();
+    fs.writeFileSync(file, "external");
+    const palette = path.join(tmpDir, "art.pyxpal");
+    fs.mkdirSync(palette);
+    harness.restart();
+    expect(harness.post).toHaveBeenLastCalledWith(harness.panel.webview, { command: "restartCancelled" });
+    fs.rmdirSync(palette);
+    harness.save(name, base64("mine"));
+    expect(vscodeState.showWarningMessage).toHaveBeenCalledOnce();
+    await Promise.resolve();
+    expect(fs.readFileSync(file, "utf8")).toBe("external");
+  });
+
+  it("blocks saves after a failed first load and allows a retry from its notification", async () => {
+    const name = "art.pyxres";
+    const file = path.join(tmpDir, name);
+    fs.mkdirSync(file);
+    const harness = createHarness(file);
+    let retry = () => {};
+    vscodeState.showErrorMessage.mockImplementationOnce(() => new Promise((resolve) => { retry = () => resolve("Retry"); }));
+    harness.ready();
+    fs.rmdirSync(file);
+    fs.writeFileSync(file, "original");
+    harness.save(name, base64("wrong"));
+    expect(fs.readFileSync(file, "utf8")).toBe("original");
+    retry();
+    await vi.waitFor(() => expect(harness.post).toHaveBeenLastCalledWith(harness.panel.webview,
+      expect.objectContaining({ command: "edit", fileData: base64("original") })));
+    harness.save(name, base64("mine"));
+    expect(fs.readFileSync(file, "utf8")).toBe("mine");
   });
 
   it("saves any other file from the editor as a capture instead", () => {
@@ -276,7 +467,7 @@ describe("Pyxel Player (.pyxapp)", () => {
 
     expect(harness.post).not.toHaveBeenCalled();
     expect(vscodeState.showErrorMessage).toHaveBeenCalledWith(
-      expect.stringContaining("Failed to read missing.pyxapp:")
+      expect.stringContaining("Failed to read missing.pyxapp:"), "Retry"
     );
   });
 

@@ -12,12 +12,12 @@ first launch.
 ## Run your first game
 
 1. Choose **Pyxel: Copy Examples** from the command palette and pick a folder.
-2. Select **Open Hello Pyxel** to open the first example in your copy.
-3. Use **Pyxel: Run** in the editor's run menu. The game opens beside the code.
-4. Change the text in `draw()` and save. The running game shows your change.
+2. Select **Run Hello Pyxel**. The game opens beside its code.
+3. Change the text in `draw()` and save. The running game shows your change.
 
-To try 3D, run `pyxel_examples/cube/c01_hello_cube.py` the same way.
-You can also run any local Pyxel script from its Explorer context menu.
+To run another example, open its Python file and choose **Pyxel: Run** in
+the editor's run menu or right-click the file in Explorer. For 3D, try
+`pyxel_examples/cube/c01_hello_cube.py`.
 
 ## Working on a game
 
@@ -44,7 +44,8 @@ You can also run any local Pyxel script from its Explorer context menu.
 - The extension is disabled in Restricted Mode because running a script
   executes workspace code.
 - Save resource edits with the Pyxel Editor's save button or Ctrl+S / Cmd+S
-  before closing the tab. Resource edits do not participate in VS Code's
+  before closing the tab. Alt+R (Option+R on macOS) asks before discarding
+  unsaved edits on reload. Resource edits do not participate in VS Code's
   unsaved indicators, Save All, or recovery backups.
 - The extension is not yet on Open VSX. Editors that install from there can
   use the `.vsix` attached to each
@@ -52,7 +53,8 @@ You can also run any local Pyxel script from its Explorer context menu.
 
 ## Reporting problems
 
-Runtime errors and Python output are written to **View › Output › Pyxel**.
+When a Python error points to your code, the game shows the file, line,
+and error. **View › Output › Pyxel** keeps the full traceback and Python output.
 For copy or save failures, also include the error notification when you
 [open an issue](https://github.com/kitao/pyxel-vscode/issues).
 

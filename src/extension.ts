@@ -55,9 +55,9 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.window.registerCustomEditorProvider(
       "pyxel.player", fileProvider, editorOptions
     ),
-    vscode.workspace.onDidSaveTextDocument((document) =>
-      controller.handleFileSave(document.uri.fsPath)
-    )
+    vscode.workspace.onDidSaveTextDocument((document) => {
+      if (document.uri.scheme === "file") controller.handleFileSave(document.uri.fsPath);
+    })
   );
 }
 

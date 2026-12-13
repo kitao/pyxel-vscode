@@ -3,9 +3,16 @@ import { parseWebviewMessage } from "../messages";
 
 describe("parseWebviewMessage", () => {
   it("parses a ready message", () => {
-    expect(parseWebviewMessage({ command: "ready" })).toEqual({
-      command: "ready",
-    });
+    expect(parseWebviewMessage({ command: "ready" })).toEqual({ command: "ready" });
+  });
+
+  it("requires an explicit change state on editor restarts", () => {
+    const command = "restartEditor";
+    for (const dirty of [true, false]) {
+      expect(parseWebviewMessage({ command, dirty })).toEqual({ command, dirty });
+    }
+    expect(parseWebviewMessage({ command })).toBeUndefined();
+    expect(parseWebviewMessage({ command, dirty: "false" })).toBeUndefined();
   });
 
   it("parses a title message", () => {
