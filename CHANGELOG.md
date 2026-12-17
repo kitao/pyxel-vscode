@@ -1,3 +1,7 @@
+## 1.1.4
+
+- Update the bundled Pyxel Web runtime and official examples to 3.0.8.
+
 ## 1.1.3
 
 - Open and run Hello Pyxel directly from the notification after copying examples.
